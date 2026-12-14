@@ -1322,7 +1322,17 @@ final class ChatTranscriptList: NSObject, UICollectionViewDelegate, UICollection
         let older = store.hasEarlierHistory || waitingAbove
         let newer = store.hasNewerHistory || waitingBelow
         let first = layout.items.first?.gap ?? 0
-        let before = older ? ChatEdgeSpinners.block - first : 0
+        // Older turns the Mac cannot be asked for now: their line's room, not a spinner's.
+        let lineRoomWas = quietTopRoom
+        quietTopRoom = older && !waitingAbove
+            ? olderNote.map { edgeSpinners.noteRoom($0, width: collectionView.bounds.width, toast: topToast()) } : nil
+        // The toast's height changed under the line (the person's text size): a reader resting at
+        // the top stays at the top, so the line stays clear of the toast. Elsewhere rows are held.
+        if let was = lineRoomWas, let now = quietTopRoom, abs(was - now) > 0.5,
+           offset <= max(0, layout.room.before - was) - collectionView.adjustedContentInset.top + 0.5 {
+            restsAtTopAfterReload = true
+        }
+        let before = older ? quietTopRoom ?? ChatEdgeSpinners.block - first : 0
         let after = newer ? max(0, ChatEdgeSpinners.blockBottom - layout.trailingGap) : 0
         if length != nil {
             // As long as the whole chat: the room for the turns not held is the block, and more.
@@ -1337,7 +1347,43 @@ final class ChatTranscriptList: NSObject, UICollectionViewDelegate, UICollection
                 room.before = min(ChatEdgeSpinners.block, max(0, lowest - (offset + top - held.top)).rounded(.up))
             }
         }
+        // The spinner's block giving way to the line's (the link dropped) takes the room at once: a
+        // reader resting at the top has the block in sight (`topRest`), and their rows come up to
+        // the line. Lower down the reload holds their rows, as for any change above them.
+        if older, room.before < layout.room.before { blockGaveWay = true }
         layout.room = room
+    }
+
+    /// The spinner's block shrank to the line's in this reload: the reload ends with the reader
+    /// no higher than the list's top rest.
+    private var blockGaveWay = false
+    /// The line's room changed under a reader resting at the top: the reload ends with them there.
+    private var restsAtTopAfterReload = false
+    /// The line's room kept before the rows in the spinner's block's place (`keepEdgeBlocks`).
+    private var quietTopRoom: CGFloat?
+    /// The screen's top toast's height, when something else knows it (tests); nil: measured
+    /// (`ChatEdgeSpinners.toastHeight`).
+    var topToastHeight: (() -> CGFloat)?
+
+    /// How tall the screen's top toast is while the link is down. It is drawn over the transcript
+    /// by the screen, at the person's own text size (never the chat's zoom, which is on the list).
+    private func topToast() -> CGFloat {
+        if let topToastHeight { return topToastHeight() }
+        let category = (collectionView.superview ?? collectionView).traitCollection.preferredContentSizeCategory
+        return ChatEdgeSpinners.toastHeight(store.connectingLine, width: collectionView.bounds.width, category: category)
+    }
+
+    /// The top toast's height may have changed (the person's text size): the line's room follows.
+    func topToastChanged() {
+        guard quietTopRoom != nil else { return }
+        reload()
+    }
+
+    /// What the top edge says while older turns are on a Mac that cannot be reached
+    /// (`AgentChatStore.olderNeedsMac`), in the list that keeps a block there.
+    private var olderNote: String? {
+        guard steady != nil, source.pagesHistory, store.olderNeedsMac else { return nil }
+        return ChatRow.olderNeedsMacLine(macName: store.summary.macName)
     }
 
     #if DEBUG
@@ -1358,6 +1404,7 @@ final class ChatTranscriptList: NSObject, UICollectionViewDelegate, UICollection
     var topRest: CGFloat {
         let before = layout.room.before
         guard steady != nil, source.pagesHistory, store.hasEarlierHistory || steadyWaitingTurns > 0 else { return before }
+        if let quietTopRoom { return max(0, before - quietTopRoom) }
         return max(0, before - ChatEdgeSpinners.block + (layout.items.first?.gap ?? 0))
     }
 
@@ -1371,6 +1418,7 @@ final class ChatTranscriptList: NSObject, UICollectionViewDelegate, UICollection
         guard source.pagesHistory, loaded, !surface.holdsTranscript, !shownIDs.isEmpty else {
             edgeSpinners.set(.top, wait: .none, center: nil, in: list)
             edgeSpinners.set(.bottom, wait: .none, center: nil, in: list)
+            edgeSpinners.setNote(nil, rowsTop: 0, in: list)
             edgeWaits = false
             return
         }
@@ -1385,7 +1433,9 @@ final class ChatTranscriptList: NSObject, UICollectionViewDelegate, UICollection
 
         var top = ChatEdgeSpinners.Wait.none
         if store.isLoadingEarlierFromMac {
-            top = .mac
+            // With no link the Mac reads nothing: an ask is answered off this phone, or with
+            // nothing, in a moment. No spinner blinks for it.
+            top = store.summary.status == .disconnected ? .phone : .mac
         } else if store.isLoadingEarlier || steadyWaitingTurns > 0 || (store.isSeeking && overBefore) {
             top = .phone
         }
@@ -1419,6 +1469,15 @@ final class ChatTranscriptList: NSObject, UICollectionViewDelegate, UICollection
         if let center = bottomCenter, !near.contains(center) { bottomCenter = nil }
         edgeSpinners.set(.top, wait: top, center: topCenter, in: list)
         edgeSpinners.set(.bottom, wait: bottom, center: bottomCenter, in: list)
+        // Where the top spinner would turn, while the Mac that holds the older turns is out of reach.
+        var note: String?
+        var rowsTop: CGFloat = 0
+        if steadyWaitingTurns == 0, !edgeSpinners.isShowing(.top), let line = olderNote, let first = layout.items.first,
+           let firstTop = layout.top(of: first.id) {
+            note = line
+            rowsTop = firstTop - first.gap
+        }
+        edgeSpinners.setNote(note, rowsTop: rowsTop, in: list)
         edgeWaits = top != .none || bottom != .none
     }
 
@@ -1665,6 +1724,7 @@ final class ChatTranscriptList: NSObject, UICollectionViewDelegate, UICollection
             _ = surface.disclosures.revision
             _ = surface.find?.currentBlock
             _ = store.hasEarlierHistory
+            _ = store.olderNeedsMac
             _ = store.newerOnDisk
             _ = store.onFirstPage
             _ = store.startLabels
@@ -2270,6 +2330,21 @@ final class ChatTranscriptList: NSObject, UICollectionViewDelegate, UICollection
                 ChatPerfSignal.count("chat.heldPt", Double(abs(top - held.top)))
             }
             break
+        }
+        if restsAtTopAfterReload {
+            restsAtTopAfterReload = false
+            if !collectionView.isDragging, !collectionView.isDecelerating {
+                collectionView.contentOffset.y = topRest - collectionView.adjustedContentInset.top
+            }
+        }
+        if blockGaveWay {
+            blockGaveWay = false
+            // Held by their row, a reader near the top would rest above the list's top: there the
+            // rows come up to the line instead. Not under a finger or a fling, which may be past it.
+            let rest = topRest - collectionView.adjustedContentInset.top
+            if !collectionView.isDragging, !collectionView.isDecelerating, collectionView.contentOffset.y < rest {
+                collectionView.contentOffset.y = rest
+            }
         }
         #if DEBUG
         noteEdgeBlockChange()

@@ -1,4 +1,5 @@
 #if os(iOS)
+import CmuxMobileDesign
 import CmuxMobileSupport
 import SwiftUI
 import Testing
@@ -91,6 +92,11 @@ import UIKit
             }.joined(separator: ", ")
         }
 
+        /// The line that stands where older turns would load, when it is drawn.
+        var olderNote: UILabel? {
+            scroll.subviews.lazy.compactMap { $0 as? UILabel }.first { $0.accessibilityIdentifier == "agentChat.olderNeedsMac" && !$0.isHidden }
+        }
+
         /// Where `row` is on screen: points below the top of the scroll view.
         func onScreen(_ row: String) -> CGFloat? {
             layout.top(of: row).map { $0 - scroll.contentOffset.y }
@@ -99,17 +105,27 @@ import UIKit
 
     /// The chat's newest turns `first ..< 200`, with older ones elsewhere, the reader dragged up to
     /// the oldest turn held and resting there.
-    func chatAtTop(first: Int, below: CGFloat) async throws -> Chat {
+    ///
+    /// `offline`: the link is down the whole way up, so every ask for an older page is answered
+    /// with none and older turns still on the Mac, as the chat's own source answers with no link.
+    func chatAtTop(first: Int, below: CGFloat, offline: Bool = false, toast: CGFloat? = nil) async throws -> Chat {
         let source = Pages()
         let store = AgentChatStore(source: source)
         store.nextFrame = nil
         store.apply(.earlierHistory(true))
         store.apply(.batch((first ..< 200).flatMap { Self.tall($0) }))
+        if offline {
+            // After the turns, as the chat's own source says it once its kept copy is in (a turn's
+            // end sets the chat idle).
+            store.apply(.status(.disconnected))
+            source.onAsk = { [weak store] in store?.apply(.earlierPage([], hasEarlier: true)) }
+        }
         let controller = ChatTranscriptController(
             placement: .owned, surface: AgentChatSurface(), store: store,
             empty: AnyView(EmptyView()), dock: AnyView(Color.clear.frame(height: 96)), jump: nil
         )
         controller.reducesMotion = { false }
+        if let toast { controller.topToastHeight = { toast } }
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
         window.rootViewController = controller
         window.makeKeyAndVisible()
@@ -128,6 +144,11 @@ import UIKit
             settled = scroll.contentSize.height == last ? settled + 1 : 0
             last = scroll.contentSize.height
         }
+        // Every turn held is in the list: one still waiting for its heights goes in above the
+        // reader later, and the list asks for no older page until it has (a loaded host measured
+        // the oldest turn after the drag, 2026-12-14, and the list never asked).
+        for _ in 0 ..< 600 where controller.turnsWaitingAbove > 0 { await chat.frames() }
+        try #require(controller.turnsWaitingAbove == 0, "\(controller.turnsWaitingAbove) turns still wait for their heights")
         // A finger drags up and lifts `below` points under the top of what is held: 0 is the very
         // top, the session line in sight; 60 has the oldest turn's prompt at the top of the screen.
         scroll.benchDecelerating = false
@@ -140,6 +161,10 @@ import UIKit
         }
         scroll.benchTracking = false
         scroll.delegate?.scrollViewDidEndDragging?(scroll, willDecelerate: false)
+        // Lifted past the top of the content (the room above the rows shrank under the finger,
+        // the reader's rows held), a scroll view springs back to it. Nothing springs under a test.
+        let top = -scroll.adjustedContentInset.top
+        if scroll.contentOffset.y < top { scroll.contentOffset.y = top }
         await chat.frames(40)
         try #require(!controller.surface.following)
         return chat
@@ -157,10 +182,74 @@ import UIKit
         }
     }
 
-    private func staysOnTheirRows(linkReturns: Bool, below: CGFloat) async throws {
-        let chat = try await chatAtTop(first: 179, below: below)
+    /// Verdict V2b (c), 2026-12-13: a chat reopened with no link and read up to the oldest turn this
+    /// phone kept showed about 180 pt of nothing above that turn (the room kept for the paging
+    /// spinner, which never turns with no link) and no word that older messages exist. The list now
+    /// says so there, in a line as tall as the session line, with no room left empty above it. When
+    /// the link is back the older pages go in above the reader, whose rows stay where they are.
+    ///
+    /// `toast`: how tall the screen's top toast is ("Connecting to m…", Retry). One row is 36 pt;
+    /// at the larger text sizes it wraps (66) and puts Retry on a row of its own (120). The line
+    /// rests under it at each, and when the height changes under a reader resting at the top.
+    @Test(arguments: zip([CGFloat(0), 60, 0], [CGFloat(36), 66, 120]))
+    func theEndOfWhatThisPhoneKeptSaysOlderMessagesNeedTheMac(below: CGFloat, toast: CGFloat) async throws {
+        try await ChatListEngine.$steadyInThisTest.withValue(true) {
+            try await staysOnTheirRows(linkReturns: true, below: below, offline: true, toast: toast)
+        }
+    }
+
+    private func staysOnTheirRows(linkReturns: Bool, below: CGFloat, offline: Bool = false, toast toastHeight: CGFloat? = nil) async throws {
+        let chat = try await chatAtTop(first: 179, below: below, offline: offline, toast: toastHeight)
         defer { chat.window.isHidden = true }
-        if linkReturns {
+        if offline {
+            await chat.frames(20)
+            let first = try #require(chat.layout.items.first?.id)
+            let top = try #require(chat.layout.top(of: first))
+            let state = "asks \(chat.source.asks), needs the Mac \(chat.store.olderNeedsMac), status \(chat.store.summary.status), "
+                + "older \(chat.store.hasEarlierHistory), loading \(chat.store.isLoadingEarlier), on disk \(chat.store.turnsOnDisk), "
+                + "room \(chat.layout.room.before), offset \(chat.scroll.contentOffset.y), spinner \(chat.controller.edgeSpinners.isShowing(.top)), "
+                + "waiting \(chat.controller.turnsWaitingAbove), turns \(chat.store.turns.count), rows \(chat.layout.items.count)"
+            let pill = toastHeight ?? 36
+            #expect(top < pill + 100, "\(top) pt above the oldest turn held, with no link to load older ones over: \(state)")
+            let note = try #require(chat.olderNote, "nothing says older messages exist: \(state)")
+            #expect(note.text == "Older messages load when m is reachable")
+            #expect(chat.scroll.contentOffset.y >= -chat.scroll.adjustedContentInset.top - 0.5, "the list rests above its top: \(state)")
+            #expect(!chat.controller.edgeSpinners.isShowing(.top), "no spinner turns with no link")
+            #expect(chat.controller.edgeSpinners.noteFrame == note.frame)
+            // The screen's top toast ("Connecting to m…", Retry) hangs 8 pt under the list's top
+            // rest: the line rests under it, not behind it (a pair, 2026-12-14).
+            let toast = CGRect(x: 0, y: 8, width: chat.scroll.bounds.width, height: pill)
+            #expect(!note.frame.intersects(toast) && note.frame.minY >= toast.maxY + 4, "the line \(note.frame) lies under the top toast \(toast)")
+            // The toast coming and going moves no row: its room is kept while the line shows.
+            if let row = chat.readersRow, let was = chat.onScreen(row) {
+                chat.store.clientError = "Couldn't reach m. Your message is still in the composer."
+                await chat.frames(12)
+                #expect(chat.store.pageNotice != nil)
+                #expect(abs((chat.onScreen(row) ?? .infinity) - was) < 0.5, "the reader's row moved when the toast came")
+                chat.store.clientError = nil
+                await chat.frames(12)
+                #expect(abs((chat.onScreen(row) ?? .infinity) - was) < 0.5, "the reader's row moved when the toast left")
+                #expect(chat.olderNote?.frame == note.frame, "the line moved with the toast")
+            }
+            // The person's text size changes with the reader resting at the top: the toast is 40 pt
+            // taller, and the line is still under it with the list still at its top.
+            if below == 0 {
+                let taller = pill + 40
+                chat.controller.topToastHeight = { taller }
+                chat.controller.topToastChanged()
+                await chat.frames(12)
+                let line = try #require(chat.olderNote).frame
+                #expect(line.minY >= 8 + taller + 4, "the line \(line) lies under a toast now \(taller) pt tall")
+                #expect(abs(chat.scroll.contentOffset.y + chat.scroll.adjustedContentInset.top) < 0.5,
+                        "the reader left the top: \(chat.scroll.contentOffset.y)")
+                chat.controller.topToastHeight = { pill }
+                chat.controller.topToastChanged()
+                await chat.frames(12)
+                #expect(chat.olderNote?.frame == note.frame, "the line is back where it was")
+                #expect(abs(chat.scroll.contentOffset.y + chat.scroll.adjustedContentInset.top) < 0.5)
+            }
+            #expect(note.frame.minY >= 0 && note.frame.maxY <= top, "the line \(note.frame) is over the rows (the first at \(top))")
+        } else if linkReturns {
             // The link was down while the reader went up, and is back.
             chat.store.apply(.status(.disconnected))
             chat.store.apply(.historyLoading(true))
@@ -184,7 +273,8 @@ import UIKit
             chat.store.apply(.status(.idle))
             chat.store.apply(.historyLoading(false))
         }
-        page()
+        // With no link nothing was on its way: the list asks again by itself once the link is back.
+        if !offline { page() }
         var worst: CGFloat = 0
         // Each change on the way: frame, the row's place, the offset, the content's height, the room before the rows, the rows.
         var trace: [String] = []
@@ -204,6 +294,7 @@ import UIKit
         #expect(abs(y - rested) < 2, "the reader's row rests \(y - rested) pt from where it was (\(chat.store.turns.count) turns held, \(chat.source.asks) asks): \(said)")
         #expect(worst < 2, "the reader's row was \(worst) pt from its place on the way: \(said)")
         #expect(!chat.controller.surface.following)
+        if offline { #expect(chat.olderNote == nil, "the chat's first turn is in: nothing older is left to say") }
     }
 }
 #endif
