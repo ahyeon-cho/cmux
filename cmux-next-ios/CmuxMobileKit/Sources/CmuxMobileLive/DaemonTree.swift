@@ -698,6 +698,15 @@ public enum DaemonEvent: Equatable, Sendable {
     /// The Mac's host holds this channel while cmux on the Mac starts (`mac-starting`, sent by the host
     /// before the daemon answers anything): the list waits and says so.
     case macStarting(MacStarting)
+    /// The Mac's sidebar document changed (`sidebar-doc-changed`, a daemon that sends the rows:
+    /// `sidebar-doc-deltas-v1`): the event line, merged into the document held in Rust
+    /// (`SidebarDocumentFollower`). It comes before the coarse event of the same change.
+    case sidebarDocument(Data)
+    /// The person's sidebar order changed on the Mac and the daemon says what changed
+    /// (`personal-changed` with `previous_revision`, a daemon that sends change sets:
+    /// `personal-deltas-v1`): the event line, merged into the `list-personal` reply held in Rust
+    /// (`PersonalRowsFollow`). Without `previous_revision` the event is a `treeChanged`.
+    case personalRows(Data)
     case other
 
     public static func parse(_ line: Data) -> DaemonEvent {
@@ -731,8 +740,12 @@ public enum DaemonEvent: Equatable, Sendable {
             // recovery path for those producers.
             let delta = DaemonTreeDelta(event: event, object: object)
             return delta.entity != nil || delta.kind.isClose ? .delta(delta) : .treeChanged
-        case "tree-changed", "layout-changed", "surface-exited", "personal-changed":
+        case "personal-changed":
+            return object["previous_revision"] != nil ? .personalRows(line) : .treeChanged
+        case "tree-changed", "layout-changed", "surface-exited":
             return .treeChanged
+        case "sidebar-doc-changed":
+            return .sidebarDocument(line)
         default:
             let prefixes = ["workspace-", "screen-", "pane-", "tab-"]
             return prefixes.contains(where: event.hasPrefix) ? .treeChanged : .other
