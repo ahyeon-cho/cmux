@@ -1,5 +1,6 @@
 // l10n-allow-file: collapsible provider stacks and multi-method inline account drawer.
 import { useEffect, useId, useRef, useState } from "react";
+import { useReleaseFlag } from "../../../experiments/releaseFlags";
 import { Spinner } from "../../../agent-session/acpmux/conversation/icons";
 import { Button } from "../../../ui/Button";
 import { focusRoute } from "../../../ui/focusRoute";
@@ -27,7 +28,8 @@ import { ChatGPTBrowserForm, ChatGPTDeviceForm } from "./ChatGPTDevicePanel";
 import { ClaudeLoginForm } from "./ClaudeLoginForm";
 import { ClaudeSetupTokenForm } from "./ClaudeSetupTokenForm";
 import { ConnectionError, ConnectionFooter, ConnectionRegion } from "./ModelConnectionFields";
-import { ModelConnectionRow, type RowAction } from "./ModelConnectionRow";
+import { ModelConnectionRow, type RowAction, ModelPlaceBadge } from "./ModelConnectionRow";
+import { isCloudMachineLogin, stackItemPlace, type ModelPlace } from "./modelPlaces";
 import type { AcpmuxUsageLimits } from "../../../agent-session/acpmux/model";
 import { AccountUsageCells } from "./AccountUsageLine";
 import { usageOut } from "../../shared/accountUsage";
@@ -83,6 +85,7 @@ export function ModelProviderStack({
   onSetup(selection: SetupSelection, trigger: HTMLElement): void;
   onAction(action: RowAction, trigger: HTMLElement): void;
 }) {
+  const cloudOn = useReleaseFlag("cloudRelease");
   const store = useStore();
   const [harnessBusy, setHarnessBusy] = useState(false);
   const [harnessError, setHarnessError] = useState<string | null>(null);
@@ -150,7 +153,11 @@ export function ModelProviderStack({
               await rowRun({ action: "enable", id: member.connection.id, on: false });
             }
           } else if (member.account.enabled) {
-            const reply = await store.runHarnesses({ action: "accountEnable", account: member.account.id, on: false });
+            const reply = await store.runHarnesses({
+              action: "accountEnable",
+              account: member.account.id,
+              on: false,
+            });
             if (!reply.ok) setHarnessError(userMessage(reply.error, SETTINGS_SENTENCES));
           }
         }
@@ -166,7 +173,11 @@ export function ModelProviderStack({
               await rowRun({ action: "enable", id: member.connection.id, on: true });
             }
           } else if (!member.account.enabled) {
-            const reply = await store.runHarnesses({ action: "accountEnable", account: member.account.id, on: true });
+            const reply = await store.runHarnesses({
+              action: "accountEnable",
+              account: member.account.id,
+              on: true,
+            });
             if (!reply.ok) setHarnessError(userMessage(reply.error, SETTINGS_SENTENCES));
           }
         }
@@ -212,7 +223,12 @@ export function ModelProviderStack({
           try {
             await new ChiefHost(store.chiefCalls).addBackend(
               modelEndpointBackend(
-                { ...conn.endpoint, name: trimmed, models: conn.endpoint.models.join(","), apiKey: "" },
+                {
+                  ...conn.endpoint,
+                  name: trimmed,
+                  models: conn.endpoint.models.join(","),
+                  apiKey: "",
+                },
                 { id: conn.provider, own: true, typedKey: conn.signedIn },
                 { revision: conn.endpoint.revision },
               ),
@@ -313,7 +329,8 @@ export function ModelProviderStack({
                 index={ids.indexOf(connection.id) >= 0 ? ids.indexOf(connection.id) : idx}
                 count={ids.length}
                 tools={tools}
-                cloud={false}
+                // A Cloud machine's sign-in acts as on Cloud: it signs out on its machine, and is set up there.
+                cloud={isCloudMachineLogin(connection)}
                 busy={rowBusy}
                 now={now}
                 focusRequest={localConnectionFocus === connection.id ? request : undefined}
@@ -334,6 +351,7 @@ export function ModelProviderStack({
                 onToggleMerged={(on) => toggleMembers(item, on)}
                 onRenameMerged={(name) => renameMembers(item, name)}
                 usage={item.usage}
+                place={cloudOn ? stackItemPlace(item) : undefined}
               />
             );
           }
@@ -355,6 +373,7 @@ export function ModelProviderStack({
               onAction={onAction}
               usage={item.usage}
               now={now}
+              place={cloudOn ? stackItemPlace(item) : undefined}
             />
           );
         })}
@@ -424,6 +443,7 @@ function HarnessStackChildRow({
   onAction,
   usage,
   now,
+  place,
 }: {
   account: ProviderAccount;
   members?: StackItem[];
@@ -440,6 +460,8 @@ function HarnessStackChildRow({
   onAction(action: RowAction, trigger: HTMLElement): void;
   usage?: AcpmuxUsageLimits | null;
   now: number;
+  /** Where it serves chats (modelPlaces.ts). */
+  place?: ModelPlace;
 }) {
   const store = useStore();
   const accountLabels = useAccountLabels();
@@ -591,6 +613,7 @@ function HarnessStackChildRow({
               <div className="row-title models-connection-name" id={nameId}>
                 {displayName}
               </div>
+              {place && <ModelPlaceBadge place={place} />}
             </div>
           )}
           {/* The plan on its own line, no middot; out of usage takes its place. */}
@@ -777,6 +800,7 @@ export function InlineAddAccountDrawer({
   const [kimiRegion, setKimiRegion] = useState(
     (models.deviceProvider === "kimi" ? models.deviceRegion : undefined) ?? kimiCatalog?.regions?.[0]?.id ?? "",
   );
+  const cloudOn = useReleaseFlag("cloudRelease");
   const activeMethod = stack.methods.find((m) => m.id === methodId) ?? stack.methods[0];
   const completeAdd = () => {
     void refreshModelsAndHarnesses(store);
@@ -1027,6 +1051,21 @@ export function InlineAddAccountDrawer({
         </div>
       )}
 
+      {cloudOn && activeMethod && (
+        <p className="row-help" data-model-setup-place="">
+          {activeMethod.id === "token"
+            ? "Use this Claude setup token locally and in Cloud."
+            : activeMethod.id === "key"
+              ? "Saved on this Mac. Enable supported keys in Settings → Cloud."
+              : stack.id === "codex" && activeMethod.id !== "cli" && !accountSignIn.inPlace
+                ? "Connect a ChatGPT plan for local and Cloud chats."
+                : stack.id === "codex"
+                  ? "This signs in on this Mac. For Cloud chats, connect ChatGPT in Settings → Cloud."
+                  : stack.id === "claude"
+                    ? "This signs in on this Mac. Use a setup token for local and Cloud chats."
+                    : "This signs in on this Mac."}
+        </p>
+      )}
       <div className="models-inline-add-body">
         {updateClaude && (
           <form

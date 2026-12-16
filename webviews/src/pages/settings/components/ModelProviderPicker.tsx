@@ -43,6 +43,7 @@ export function ModelProviderPicker({
   setOpen,
   trigger,
   cloud,
+  bridge,
   disabled,
   handingOff,
   onPick,
@@ -51,6 +52,7 @@ export function ModelProviderPicker({
   setOpen(open: boolean): void;
   trigger: RefObject<HTMLButtonElement | null>;
   cloud: boolean;
+  bridge?: boolean;
   disabled: boolean;
   handingOff: boolean;
   onPick(id: string): void;
@@ -95,7 +97,7 @@ export function ModelProviderPicker({
         initialFocus={search}
         finalFocus={handingOff ? false : trigger}
       >
-        {open && <ProviderOptions search={search} cloud={cloud} onPick={onPick} />}
+        {open && <ProviderOptions bridge={bridge} search={search} cloud={cloud} onPick={onPick} />}
       </Popover>
     </>
   );
@@ -104,10 +106,12 @@ export function ModelProviderPicker({
 function ProviderOptions({
   search,
   cloud,
+  bridge,
   onPick,
 }: {
   search: RefObject<HTMLInputElement | null>;
   cloud: boolean;
+  bridge?: boolean;
   onPick(id: string): void;
 }) {
   const [query, setQuery] = useState("");
@@ -119,7 +123,7 @@ function ProviderOptions({
   const matches = searchProviders(query).filter(
     (provider) =>
       provider.group !== "local" &&
-      canAddProvider(provider, cloud) &&
+      canAddProvider(provider, cloud, bridge) &&
       listedInConnectPicker(provider) &&
       !providerDisabledReason(provider),
   );
